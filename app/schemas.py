@@ -1,61 +1,86 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+
+PlanAction = Literal["draft_content", "review_content", "create_document"]
+Stage = Literal["draft_content", "review_content", "revise_content", "create_document"]
+ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+Description = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 
 
 class PlannedTask(BaseModel):
     model_config = ConfigDict(coerce_numbers_to_str=True)
 
-    id: str
-    description: str
-    action: Literal[
-        "draft_content",
-        "review_content",
-        "create_document",
-    ]
+    id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
+    description: Description
+    action: PlanAction
 
 
 class DocumentPlan(BaseModel):
-    title: str
-    document_type: str
-    assumptions: list[str] = Field(default_factory=list)
-    sections: list[str] = Field(min_length=2, max_length=12)
-    tasks: list[PlannedTask] = Field(min_length=3, max_length=6)
+    title: ShortText
+    document_type: ShortText
+    assumptions: list[Description] = Field(default_factory=list, max_length=12)
+    sections: list[ShortText] = Field(min_length=2, max_length=12)
+    tasks: list[PlannedTask] = Field(min_length=3, max_length=3)
 
     @model_validator(mode="after")
     def validate_tasks(self):
-        actions = [task.action for task in self.tasks]
-
-        required = [
+        if [task.action for task in self.tasks] != [
             "draft_content",
             "review_content",
             "create_document",
-        ]
-
-        if len(actions) != len(set(actions)):
-            raise ValueError("Duplicate task actions are not allowed.")
-
-        if actions != required:
-            raise ValueError(
-                "Tasks must contain draft_content, review_content, "
-                "and create_document in that order."
-            )
-
+        ]:
+            raise ValueError("Tasks must draft, review, and create the document in order.")
+        if len({task.id for task in self.tasks}) != len(self.tasks):
+            raise ValueError("Task IDs must be unique.")
         return self
 
 
 class AgentRequest(BaseModel):
-    request: str = Field(
-        min_length=5,
-        max_length=5000,
-        description="Natural-language request for a business document",
-    )
+    request: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=5000)]
+
+
+class ReviewVerdict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    passed: bool
+    feedback: Annotated[str, StringConstraints(strip_whitespace=True, max_length=4000)]
+
+    @model_validator(mode="after")
+    def require_actionable_feedback(self):
+        if not self.passed and not self.feedback:
+            raise ValueError("A failed review requires feedback.")
+        return self
+
+
+class ReviewStatus(BaseModel):
+    draft_version: int = Field(ge=1)
+    outcome: Literal["passed", "failed"]
+
+
+class StageResult(BaseModel):
+    stage: Stage
+    revision_number: int = Field(ge=0)
+    draft_version: int = Field(ge=1)
+    review_outcome: Literal["passed", "failed"] | None = None
 
 
 class Task(BaseModel):
     id: str
     description: str
-    status: str = "pending"
+    action: Stage
+    status: Literal["pending", "completed"] = "pending"
+
+
+class WorkflowResult(BaseModel):
+    status: Literal["completed", "needs_attention"]
+    stage: Stage
+    revision_number: int = Field(ge=0)
+    draft_version: int = Field(ge=1)
+    review: ReviewStatus
+    stages: list[StageResult]
+    document_path: str | None = None
 
 
 class AgentResponse(BaseModel):
@@ -64,4 +89,11 @@ class AgentResponse(BaseModel):
     plan: list[Task]
     assumptions: list[str]
     execution_log: list[str]
-    document_url: str
+    document_url: str | None
+    document_plan: DocumentPlan
+    status: Literal["completed", "needs_attention"]
+    stage: Stage
+    revision_number: int
+    draft_version: int
+    review: ReviewStatus
+    stages: list[StageResult]

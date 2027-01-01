@@ -3,6 +3,29 @@ from pathlib import Path
 from app import ui
 
 
+def test_gradio_ui_displays_needs_attention_without_downloading(monkeypatch):
+    class Response:
+        ok = True
+
+        def json(self):
+            return {
+                "status": "needs_attention",
+                "message": "The final draft needs attention.",
+                "execution_log": ["Review failed for draft 3."],
+                "document_url": None,
+            }
+
+    def unexpected_download(*args, **kwargs):
+        raise AssertionError("A failed review must not trigger a download.")
+
+    monkeypatch.setattr(ui.requests, "post", lambda *args, **kwargs: Response())
+    monkeypatch.setattr(ui.requests, "get", unexpected_download)
+    status, _, log, path = ui.generate_document("Write an onboarding guide.")
+    assert "Needs attention" in status
+    assert "Review failed for draft 3." in log
+    assert path is None
+
+
 def test_gradio_ui_displays_revision_workflow(monkeypatch):
     """Test the Gradio callback without calling FastAPI or Groq."""
 

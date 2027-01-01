@@ -1,11 +1,11 @@
 # AI Document Generation Agent
 
-An AI-powered document generation system that converts natural-language requests into structured Word documents using model-directed tool calling and a review-and-revision workflow.
+An AI-powered document generation system that converts natural-language requests into structured Word documents using a LangGraph workflow with drafting, review, and bounded revision.
 
 ## Features
 
 - **AI Planning:** *Generates a document plan with a title, sections, assumptions, and tasks.*
-- **Agent Workflow:** *Uses Groq tool calling and LangGraph to select and execute tools.*
+- **Workflow:** *Uses LangGraph to run fixed stages and Groq to generate plans, drafts, reviews, and revisions.*
 - **Content Review:** *Reviews generated content and supports revisions when necessary.*
 - **Word Generation:** *Creates downloadable `.docx` documents.*
 - **Execution Tracking:** *Displays task statuses, execution logs, and document download links.*
@@ -15,9 +15,7 @@ An AI-powered document generation system that converts natural-language requests
 
 The application follows this workflow:
 
-<img width="1622" height="815" alt="AI Document Generation Agent Architecture" src="https://github.com/user-attachments/assets/e701de8d-8c68-4d2e-8d07-3d0ad09b06cf" />
-
-The agent can draft content, review it, revise it if required, and create the final document. Revision and agent-turn limits help prevent endless execution loops.
+FastAPI generates a document plan and runs it through LangGraph. The graph drafts the document, reviews that draft, and allows up to two revisions. Each revised draft is reviewed before export. A passing review produces a Word document. A failed review after the final revision returns `needs_attention` with no download URL.
 
 ## Tech Stack
 
@@ -87,11 +85,9 @@ The tests cover the API and agent workflow, including content revision scenarios
 
 The agent plans the document, generates and reviews the content, and produces a downloadable Word document.
 
-## Document Generation Approaches
+## Workflow response
 
-The project evolved from a predefined workflow to a model-directed agent workflow.
-
-- **`app/agent.py` — Planning and Original Workflow:** Generates a structured document plan using the LLM. The original `execute_plan()` function follows predefined steps to execute the plan.
-- **`app/graph_agent.py` — Agent Workflow:** Uses Groq tool calling and LangGraph to manage drafting, reviewing, conditional revision, and Word document creation. The model selects tools based on the current workflow state and review results.
-
-The current application retains `generate_plan()` from `agent.py` and uses `graph_agent.py` for execution, enabling more flexible, model-directed workflows.
+`POST /agent` returns the validated `document_plan`, the executed `stages`, the
+final status, and the latest draft's review outcome. Draft versions start at 1
+and the revision counter starts at 0. Gradio uses the execution summary and
+shows a download only when the workflow completes successfully.

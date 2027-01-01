@@ -190,6 +190,15 @@ def generate_document(request_text: str):
         execution_log = result.get("execution_log", [])
         document_url = result.get("document_url")
 
+        if result.get("status") == "needs_attention":
+            message = html.escape(str(result.get("message", "The draft needs attention.")))
+            return (
+                f"**Needs attention:** {message}",
+                render_plan(plan),
+                render_execution_log(execution_log),
+                None,
+            )
+
         if not document_url:
             return (
                 "**Generation failed:** The API returned no document URL.",
@@ -280,8 +289,8 @@ with gr.Blocks(title="Fluid AI Document Agent") as demo:
 
         Turn a written request into a structured Word document.
 
-        The LangGraph agent selects tools to draft, review, revise when
-        needed, and generate the final document.
+        The workflow drafts, reviews, and revises when needed before
+        generating the final document.
         """
     )
 
