@@ -1,11 +1,15 @@
 import html
 import os
-import tempfile
-from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 import gradio as gr
 import requests
+from gradio.processing_utils import save_bytes_to_cache
+from starlette.middleware import Middleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from app.export_storage import DOCX_NAME, EXPORT_ID, attachment_name
+from app.settings import ARTIFACT_TTL, CLEANUP_INTERVAL, GENERATION_TIMEOUT
 
 API_BASE_URL = os.getenv(
     "API_BASE_URL",
@@ -136,7 +140,7 @@ def extract_error(response):
     try:
         data = response.json()
     except ValueError:
-        return response.text[:1000], []
+        return "The API returned an invalid error response.", []
 
     detail = data.get("detail", data.get("message", data))
 
@@ -171,7 +175,7 @@ def generate_document(request_text: str):
         response = requests.post(
             f"{API_BASE_URL}/agent",
             json={"request": request_text.strip()},
-            timeout=(10, 300),
+            timeout=(10, GENERATION_TIMEOUT + 15),
         )
 
         if not response.ok:
@@ -207,17 +211,16 @@ def generate_document(request_text: str):
                 None,
             )
 
-        # Only accept a relative document path, not an arbitrary URL.
         parsed_url = urlparse(document_url)
-        filename = Path(unquote(parsed_url.path)).name
+        key = parsed_url.path.removeprefix("/documents/")
 
         if (
             parsed_url.scheme
             or parsed_url.netloc
             or parsed_url.query
             or parsed_url.fragment
-            or not filename.lower().endswith(".docx")
-            or filename in ("", ".", "..")
+            or parsed_url.path != f"/documents/{key}"
+            or not (EXPORT_ID.fullmatch(key) or DOCX_NAME.fullmatch(key))
         ):
             return (
                 "**Generation failed:** Invalid document URL.",
@@ -227,19 +230,16 @@ def generate_document(request_text: str):
             )
 
         file_response = requests.get(
-            f"{API_BASE_URL}/documents/{filename}",
+            f"{API_BASE_URL}/documents/{key}",
             timeout=(10, 60),
+            allow_redirects=False,
         )
         file_response.raise_for_status()
+        if file_response.status_code != 200:
+            raise ValueError("Unexpected download status.")
 
-        # Save the API response so Gradio can serve it as a download.
-        with tempfile.NamedTemporaryFile(
-            suffix=".docx",
-            prefix="fluid_ai_",
-            delete=False,
-        ) as temp_file:
-            temp_file.write(file_response.content)
-            document_path = temp_file.name
+        filename = attachment_name(str(result.get("title", "Generated document")))
+        document_path = save_bytes_to_cache(file_response.content, filename, document_output.GRADIO_CACHE)
 
         title = html.escape(str(result.get("title", "Generated document")))
         message = html.escape(
@@ -255,17 +255,17 @@ def generate_document(request_text: str):
             document_path,
         )
 
-    except requests.HTTPError as exc:
+    except requests.HTTPError:
         return (
-            f"**Download/API error:** {html.escape(str(exc))}",
+            "**Download/API error:** The document could not be downloaded.",
             empty_plan,
             empty_log,
             None,
         )
 
-    except requests.RequestException as exc:
+    except requests.RequestException:
         return (
-            f"**Connection error:** {html.escape(str(exc))}\n\n"
+            "**Connection error:** Could not reach the FastAPI backend.\n\n"
             "Check that the FastAPI backend is running and API_BASE_URL "
             "points to the correct address.",
             empty_plan,
@@ -273,16 +273,20 @@ def generate_document(request_text: str):
             None,
         )
 
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError):
         return (
-            f"**Response/file error:** {html.escape(str(exc))}",
+            "**Response/file error:** Could not process the generated document.",
             empty_plan,
             empty_log,
             None,
         )
 
 
-with gr.Blocks(title="Fluid AI Document Agent") as demo:
+with gr.Blocks(
+    title="Fluid AI Document Agent",
+    delete_cache=(CLEANUP_INTERVAL, ARTIFACT_TTL),
+    analytics_enabled=False,
+) as demo:
     gr.Markdown(
         """
         # Fluid AI — Document Agent
@@ -336,4 +340,11 @@ with gr.Blocks(title="Fluid AI Document Agent") as demo:
 
 
 if __name__ == "__main__":
-    demo.queue().launch()
+    demo.queue(max_size=1).launch(
+        server_name="127.0.0.1",
+        share=False,
+        ssr_mode=False,
+        app_kwargs={"middleware": [
+            Middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"]),
+        ]},
+    )

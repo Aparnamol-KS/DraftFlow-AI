@@ -5,6 +5,7 @@ timeout configuration, SDK-level retries, and provider
 error normalisation.
 """
 
+import logging
 import os
 from typing import Any
 
@@ -16,6 +17,8 @@ from groq import (
     APITimeoutError,
     Groq,
 )
+
+from app.generation import remaining_time
 
 load_dotenv()
 
@@ -54,12 +57,22 @@ client = Groq(
     timeout=60.0,  # Prevents a request from waiting indefinitely
 )
 
+# SDK debug records may contain the completion payload and transport headers.
+for logger_name in ("groq", "groq._base_client", "httpx", "httpcore", "httpcore.http11",
+                    "httpcore.http2", "httpcore.connection", "httpcore.proxy"):
+    logging.getLogger(logger_name).setLevel(logging.CRITICAL + 1)
+
 
 def create_chat_completion(**kwargs: Any):
     """Create a Groq completion and normalize provider failures."""
 
+    remaining = remaining_time()
+    if remaining is not None:
+        kwargs.setdefault("timeout", min(60.0, remaining))
     try:
-        return client.chat.completions.create(**kwargs)
+        response = client.chat.completions.create(**kwargs)
+        remaining_time()
+        return response
 
     except APITimeoutError as exc:
         raise LLMProviderError(

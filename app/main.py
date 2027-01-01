@@ -1,19 +1,51 @@
+import asyncio
 import logging
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.datastructures import MutableHeaders
 
 from app.agent import generate_plan
+from app.document import OUTPUT_DIR
+from app.export_storage import cleanup_expired, lease_export
+from app.generation import (
+    GenerationCapacityError, GenerationDeadlineError, GenerationRunner,
+    correlation_id, log_event, tracked_stage,
+)
 from app.graph_agent import execute_graph
 from app.llm_client import LLMProviderError
 from app.schemas import AgentRequest, AgentResponse, Task
+from app.settings import ARTIFACT_TTL, CLEANUP_INTERVAL, GENERATION_CAPACITY, GENERATION_TIMEOUT
 
-logger = logging.getLogger(__name__)
+runner = GenerationRunner(GENERATION_CAPACITY, GENERATION_TIMEOUT)
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    await run_in_threadpool(cleanup_expired, OUTPUT_DIR, ARTIFACT_TTL)
+
+    async def sweep():
+        while True:
+            await asyncio.sleep(CLEANUP_INTERVAL)
+            await run_in_threadpool(cleanup_expired, OUTPUT_DIR, ARTIFACT_TTL)
+
+    task = asyncio.create_task(sweep())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
 
 app = FastAPI(
+    lifespan=lifespan,
     title="Fluid AI Autonomous Agent",
     description=(
         "An LLM-powered agent that plans tasks, executes them, "
@@ -21,8 +53,33 @@ app = FastAPI(
     ),
     version="1.0.0",
 )
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
-OUTPUT_DIR = Path(__file__).resolve().parent.parent / "outputs"
+
+class CorrelationMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = uuid4().hex
+        token = correlation_id.set(request_id)
+
+        async def send_with_id(message):
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["X-Correlation-ID"] = request_id
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_id)
+        finally:
+            correlation_id.reset(token)
+
+
+app.add_middleware(CorrelationMiddleware)
 
 
 def handle_provider_error(exc: LLMProviderError) -> HTTPException:
@@ -81,87 +138,119 @@ def health_check():
     return {"status": "healthy"}
 
 
+@tracked_stage("planning")
+def plan_document(request: str):
+    return generate_plan(request)
+
+
+def generate_response(request: str):
+    plan = plan_document(request)
+    result = execute_graph(request, plan)
+    export_id = Path(result.document_path).parent.name if result.document_path else None
+
+    descriptions = {task.action: task.description for task in plan.tasks}
+    actions = dict.fromkeys(event.stage for event in result.stages)
+    tasks = [
+        Task(
+            id=f"T{index}",
+            description=descriptions.get(action, "Revise Content"),
+            action=action,
+            status="completed",
+        )
+        for index, action in enumerate(actions, start=1)
+    ]
+    log = ["LangGraph execution started."]
+    for event in result.stages:
+        if event.stage == "draft_content":
+            log.append("Draft content generated.")
+        elif event.stage == "review_content":
+            log.append(f"Review {event.review_outcome} for draft {event.draft_version}.")
+        elif event.stage == "revise_content":
+            log.append(f"Draft revised (revision {event.revision_number}).")
+        else:
+            log.append("Word document generated.")
+
+    if result.status == "needs_attention":
+        message = "The final draft needs attention. The review did not pass after the allowed revisions."
+    else:
+        message = "The agent completed the workflow and generated a Word document."
+
+    return AgentResponse(
+        message=message,
+        title=plan.title,
+        plan=tasks,
+        assumptions=plan.assumptions,
+        execution_log=log,
+        document_url=f"/documents/{export_id}" if export_id else None,
+        document_plan=plan,
+        status=result.status,
+        stage=result.stage,
+        revision_number=result.revision_number,
+        draft_version=result.draft_version,
+        review=result.review,
+        stages=result.stages,
+    )
+
+
 @app.post("/agent", response_model=AgentResponse)
 async def run_agent(payload: AgentRequest):
+    log_event("requested")
     try:
-        plan = await run_in_threadpool(generate_plan, payload.request)
-        result = await run_in_threadpool(execute_graph, payload.request, plan)
-        filename = Path(result.document_path).name if result.document_path else None
-
-        descriptions = {task.action: task.description for task in plan.tasks}
-        actions = dict.fromkeys(event.stage for event in result.stages)
-        tasks = [
-            Task(
-                id=f"T{index}",
-                description=descriptions.get(action, "Revise Content"),
-                action=action,
-                status="completed",
-            )
-            for index, action in enumerate(actions, start=1)
-        ]
-        log = ["LangGraph execution started."]
-        for event in result.stages:
-            if event.stage == "draft_content":
-                log.append("Draft content generated.")
-            elif event.stage == "review_content":
-                log.append(f"Review {event.review_outcome} for draft {event.draft_version}.")
-            elif event.stage == "revise_content":
-                log.append(f"Draft revised (revision {event.revision_number}).")
-            else:
-                log.append("Word document generated.")
-
-        if result.status == "needs_attention":
-            message = "The final draft needs attention. The review did not pass after the allowed revisions."
-        else:
-            message = "The agent completed the workflow and generated a Word document."
-
-        return AgentResponse(
-            message=message,
-            title=plan.title,
-            plan=tasks,
-            assumptions=plan.assumptions,
-            execution_log=log,
-            document_url=f"/documents/{filename}" if filename else None,
-            document_plan=plan,
-            status=result.status,
-            stage=result.stage,
-            revision_number=result.revision_number,
-            draft_version=result.draft_version,
-            review=result.review,
-            stages=result.stages,
-        )
+        result = await runner.run(lambda: generate_response(payload.request))
+        log_event(result.status)
+        return result
+    except GenerationCapacityError:
+        log_event("capacity_exceeded", level=logging.WARNING)
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "generation_capacity_exceeded", "message": "All generation slots are busy."},
+        ) from None
+    except GenerationDeadlineError:
+        log_event("deadline_exceeded", level=logging.WARNING)
+        raise HTTPException(
+            status_code=504,
+            detail={"code": "generation_deadline_exceeded", "message": "Document generation exceeded its time limit."},
+        ) from None
     except LLMProviderError as exc:
-        logger.warning(
-            "Provider failure: type=%s status=%s retryable=%s",
-            exc.error_type, exc.status_code, exc.retryable,
-        )
+        log_event("provider_failure", level=logging.WARNING)
         raise handle_provider_error(exc) from None
     except Exception:
-        logger.error("Document workflow failed internally")
+        log_event("internal_failure", level=logging.ERROR)
         raise HTTPException(status_code=500, detail="Document generation failed internally.") from None
 
 
-@app.get("/documents/{filename}")
-def download_document(filename: str):
-    # Only serve DOCX files from the designated output directory.
-    if Path(filename).name != filename or not filename.endswith(".docx"):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid filename.",
+class DownloadResponse(FileResponse):
+    def __init__(self, path, info, release):
+        super().__init__(
+            path,
+            stat_result=info,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            filename=path.name,
+            headers={"Cache-Control": "no-store"},
         )
+        self.release = release
 
-    file_path = (OUTPUT_DIR / filename).resolve()
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        except* OSError:
+            # FileResponse has started the transfer. Let the server close it
+            # without exposing the filesystem exception or a truncated success.
+            log_event("storage_failure", stage="download", level=logging.ERROR)
+        finally:
+            self.release()
 
-    if file_path.parent != OUTPUT_DIR.resolve() or not file_path.is_file():
-        raise HTTPException(
-            status_code=404,
-            detail="Document not found.",
-        )
 
-    return FileResponse(
-        path=file_path,
-        media_type=(
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        ),
-        filename=filename,
-    )
+@app.get("/documents/{document_key}")
+def download_document(document_key: str):
+    try:
+        path, info, release = lease_export(OUTPUT_DIR, document_key, ARTIFACT_TTL)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid document ID.") from None
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Document not found.") from None
+    except OSError:
+        log_event("storage_failure", stage="download", level=logging.ERROR)
+        raise HTTPException(status_code=500, detail="Document could not be opened.") from None
+
+    return DownloadResponse(path, info, release)

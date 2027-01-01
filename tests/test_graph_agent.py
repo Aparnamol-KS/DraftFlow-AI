@@ -1,5 +1,9 @@
 import json
+import logging
+import os
+import re
 from io import BytesIO
+from threading import Event
 from types import SimpleNamespace
 
 import httpx
@@ -60,7 +64,7 @@ def script_provider(monkeypatch):
 def api(monkeypatch, tmp_path):
     monkeypatch.setattr(document, "OUTPUT_DIR", tmp_path)
     monkeypatch.setattr(main, "OUTPUT_DIR", tmp_path)
-    with TestClient(main.app) as client:
+    with TestClient(main.app, base_url="http://localhost") as client:
         yield client
 
 
@@ -81,12 +85,18 @@ def test_successful_generation_and_download(api, script_provider):
     assert len(calls) == 3
     assert calls[1]["messages"][1]["content"].startswith(f"Request: {REQUEST}\n")
     assert INITIAL not in response.text
+    assert re.fullmatch(r"/documents/[0-9a-f]{32}", body["document_url"])
+    assert re.fullmatch(r"[0-9a-f]{32}", response.headers["X-Correlation-ID"])
 
     download = api.get(body["document_url"])
     assert download.status_code == 200
-    assert "attachment" in download.headers["content-disposition"]
+    assert download.headers["content-disposition"] == 'attachment; filename="Onboarding_Guide.docx"'
+    assert download.headers["cache-control"] == "no-store"
     rendered = Document(BytesIO(download.content))
     assert "First draft" in [paragraph.text for paragraph in rendered.paragraphs]
+    partial = api.get(body["document_url"], headers={"Range": "bytes=0-3"})
+    assert partial.status_code == 206
+    assert partial.content == download.content[:4]
 
 
 def test_failed_review_then_successful_revision(api, script_provider):
@@ -256,3 +266,78 @@ def test_internal_error_does_not_expose_details(api, script_provider, monkeypatc
 
 def test_health(api):
     assert api.get("/health").json() == {"status": "healthy"}
+
+
+def test_download_boundaries(api, tmp_path):
+    outside = tmp_path.parent / "outside.docx"
+    outside.write_bytes(b"private outside content")
+    os.link(outside, tmp_path / "Linked.docx")
+    (tmp_path / "Legacy.docx").write_bytes(b"legacy")
+
+    assert api.get("/documents/Legacy.docx").content == b"legacy"
+    assert api.get("/documents/Linked.docx").status_code == 404
+    assert api.get("/documents/" + "0" * 32).status_code == 404
+    assert api.get("/documents/not-an-id").status_code == 400
+    for path in ("%2e%2e%2foutside.docx", "%2e%2e%5coutside.docx", "C:%5coutside.docx"):
+        result = api.get(f"/documents/{path}")
+        assert result.status_code in (400, 404)
+        assert outside.read_bytes() not in result.content
+    assert api.get("/documents/Legacy.docx", headers={"Host": "external.invalid"}).status_code == 400
+
+
+def test_deadline_keeps_blocked_provider_in_capacity(api, monkeypatch, tmp_path):
+    runner = main.GenerationRunner(capacity=1, timeout=0.25)
+    monkeypatch.setattr(main, "runner", runner)
+    started = Event()
+    release = Event()
+    calls = []
+
+    def blocked_create(**kwargs):
+        calls.append(kwargs)
+        started.set()
+        assert release.wait(timeout=5)
+        return completion(json.dumps(PLAN))
+
+    monkeypatch.setattr(llm_client.client.chat.completions, "create", blocked_create)
+    try:
+        first = api.post("/agent", json={"request": REQUEST})
+        assert started.is_set()
+        assert first.status_code == 504
+        assert first.json()["detail"]["code"] == "generation_deadline_exceeded"
+        second = api.post("/agent", json={"request": REQUEST})
+        assert second.status_code == 503
+        assert second.json()["detail"]["code"] == "generation_capacity_exceeded"
+        assert len(calls) == 1
+        assert 0 < calls[0]["timeout"] <= 0.25
+
+        release.set()
+        runner.executor.submit(lambda: None).result(timeout=5)
+        assert list(tmp_path.iterdir()) == []
+        assert len(calls) == 1
+        monkeypatch.setattr(llm_client.client.chat.completions, "create", lambda **_: completion("bad"))
+        assert api.post("/agent", json={"request": REQUEST}).status_code == 502
+    finally:
+        release.set()
+        runner.executor.shutdown()
+
+
+def test_stage_logs_share_server_id_without_sensitive_values(api, script_provider, caplog, tmp_path):
+    secret = "secret-token-xyz"
+    prompt = "Sensitive prompt value"
+    body = "Private document body"
+    title = "Confidential document title"
+    script_provider(json.dumps({**PLAN, "title": title}), body, APPROVED)
+
+    with caplog.at_level(logging.DEBUG):
+        response = api.post("/agent", json={"request": prompt}, headers={"X-Correlation-ID": secret})
+
+    assert response.status_code == 200
+    request_id = response.headers["X-Correlation-ID"]
+    records = [record for record in caplog.records if hasattr(record, "correlation_id")]
+    assert {record.correlation_id for record in records} == {request_id}
+    assert [(record.stage, record.event) for record in records if record.event == "started"] == [
+        ("planning", "started"), ("draft_content", "started"),
+        ("review_content", "started"), ("create_document", "started"),
+    ]
+    for value in (secret, prompt, body, title, str(tmp_path)):
+        assert value not in caplog.text

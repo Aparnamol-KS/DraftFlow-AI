@@ -67,7 +67,7 @@ def test_gradio_ui_displays_revision_workflow(monkeypatch):
             "Review passed.",
             "Word document generated: report.docx",
         ],
-        "document_url": "/documents/report.docx",
+        "document_url": "/documents/" + "a" * 32,
     }
 
     class FakeResponse:
@@ -120,6 +120,7 @@ def test_gradio_ui_displays_revision_workflow(monkeypatch):
         # Gradio should receive a downloadable file.
         assert document_path is not None
         assert Path(document_path).is_file()
+        assert Path(document_path).name == "AI_Technical_Report.docx"
         assert Path(document_path).read_bytes() == b"Mock Word document"
 
     finally:

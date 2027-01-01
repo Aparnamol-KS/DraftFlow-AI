@@ -3,9 +3,11 @@ from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from langsmith import tracing_context
 from pydantic import ValidationError
 
 from app.document import create_docx
+from app.generation import tracked_stage
 from app.llm_client import InvalidCompletionError, complete_text
 from app.schemas import DocumentPlan, ReviewStatus, ReviewVerdict, StageResult, WorkflowResult
 
@@ -137,10 +139,10 @@ def create_document(state: AgentState) -> dict:
 
 def build_graph():
     graph = StateGraph(AgentState)
-    graph.add_node("draft_content", draft_content)
-    graph.add_node("review_content", review_content)
-    graph.add_node("revise_content", revise_content)
-    graph.add_node("create_document", create_document)
+    graph.add_node("draft_content", tracked_stage("draft_content")(draft_content))
+    graph.add_node("review_content", tracked_stage("review_content")(review_content))
+    graph.add_node("revise_content", tracked_stage("revise_content")(revise_content))
+    graph.add_node("create_document", tracked_stage("create_document")(create_document))
     graph.add_edge(START, "draft_content")
     graph.add_edge("draft_content", "review_content")
     graph.add_conditional_edges(
@@ -156,7 +158,7 @@ workflow_graph = build_graph()
 
 
 def execute_graph(request: str, plan: DocumentPlan) -> WorkflowResult:
-    result = workflow_graph.invoke({
+    initial_state: AgentState = {
         "request": request,
         "plan": plan,
         "content": "",
@@ -165,7 +167,9 @@ def execute_graph(request: str, plan: DocumentPlan) -> WorkflowResult:
         "review": None,
         "reviewed_version": None,
         "stages": [],
-    })
+    }
+    with tracing_context(enabled=False):
+        result = workflow_graph.invoke(initial_state)
     review = result["review"]
     version = result["draft_version"]
     path = result.get("document_path")

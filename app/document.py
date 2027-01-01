@@ -1,5 +1,4 @@
 import re
-from datetime import datetime, timezone
 from pathlib import Path
 
 from docx import Document
@@ -8,6 +7,8 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
+
+from app.export_storage import save_export
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 OUTPUT_DIR = PROJECT_ROOT / "outputs"
@@ -323,13 +324,6 @@ def create_docx(
     title: str, document_type: str, content: str, assumptions: list[str]
 ) -> Path:
     """Create a polished Word document from Markdown-like content."""
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    safe_title = re.sub(r"[^a-zA-Z0-9_-]+", "_", title).strip("_")
-    safe_title = safe_title[:60] or "business_document"
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    output_path = OUTPUT_DIR / f"{safe_title}_{timestamp}.docx"
-
     doc = Document()
     section = doc.sections[0]
     section.top_margin = Inches(0.7)
@@ -525,5 +519,4 @@ def create_docx(
     footer_run.font.color.rgb = RGBColor.from_string(MUTED_TEXT)
     add_page_number(footer)
 
-    doc.save(output_path)
-    return output_path
+    return save_export(OUTPUT_DIR, title, doc.save)
