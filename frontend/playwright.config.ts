@@ -16,7 +16,7 @@ export default defineConfig({
       env: { GROQ_API_KEY: 'offline-test-key' },
     },
     {
-      command: 'npm run dev -- --host 127.0.0.1 --port 5177 --strictPort',
+      command: 'npm run dev -- --host 127.0.0.1 --port 5177 --strictPort --bypass-lock',
       url: frontend,
       env: { DRAFTFLOW_PROXY_TARGET: backend },
     },
