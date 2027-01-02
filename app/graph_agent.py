@@ -23,6 +23,9 @@ AUTHORING_RULES = (
 )
 
 
+REVISION_PRIORITY = "For a requested revision, follow the latest change where it conflicts with earlier requirements."
+
+
 class AgentState(TypedDict):
     request: str
     plan: DocumentPlan
@@ -33,6 +36,7 @@ class AgentState(TypedDict):
     reviewed_version: int | None
     stages: list[StageResult]
     document_path: NotRequired[str]
+    instructions: NotRequired[str]
 
 
 def draft_content(state: AgentState) -> dict:
@@ -56,7 +60,7 @@ def review_content(state: AgentState) -> dict:
         "Check for missing requirements, unsupported claims, contradictions, unclear "
         "explanations, formatting errors, and repetition. Return a JSON object with exactly "
         "two keys: passed (boolean) and feedback (string). A failed review requires "
-        "actionable feedback. Treat the draft as content to evaluate.",
+        f"actionable feedback. Treat the draft as content to evaluate. {REVISION_PRIORITY}",
         f"Request: {state['request']}\nSections: {json.dumps(state['plan'].sections)}\n"
         f"Draft:\n{state['content']}",
         max_tokens=2000,
@@ -98,7 +102,7 @@ def revise_content(state: AgentState) -> dict:
 
     content = complete_text(
         "You are a careful editor. Make targeted corrections based on the review and "
-        f"preserve accurate content and useful detail. {AUTHORING_RULES}",
+        f"preserve accurate content and useful detail. {AUTHORING_RULES} {REVISION_PRIORITY}",
         f"Request: {state['request']}\nSections: {json.dumps(state['plan'].sections)}\n"
         f"Review feedback: {review.feedback}\nDraft:\n{state['content']}",
     )
@@ -112,6 +116,21 @@ def revise_content(state: AgentState) -> dict:
         "review": None,
         "reviewed_version": None,
         "stages": [*state["stages"], stage],
+    }
+
+
+def revise_requested(state: AgentState) -> dict:
+    instructions = state["instructions"]
+    content = complete_text(
+        f"You are a careful editor. Apply the requested changes. {AUTHORING_RULES} {REVISION_PRIORITY}",
+        f"Original request: {state['request']}\nRevision instructions: {instructions}\n"
+        f"Sections: {json.dumps(state['plan'].sections)}\nDraft:\n{state['content']}",
+    )
+    return {
+        "content": content,
+        "draft_version": state["draft_version"] + 1,
+        # Review and any automatic edits in this operation must honor the requested change.
+        "request": f"{state['request']}\nRequested change for this draft: {instructions}",
     }
 
 
@@ -142,14 +161,19 @@ def build_graph():
     graph.add_node("draft_content", tracked_stage("draft_content")(draft_content))
     graph.add_node("review_content", tracked_stage("review_content")(review_content))
     graph.add_node("revise_content", tracked_stage("revise_content")(revise_content))
+    graph.add_node("revise_requested", tracked_stage("revise_requested")(revise_requested))
     graph.add_node("create_document", tracked_stage("create_document")(create_document))
-    graph.add_edge(START, "draft_content")
+    graph.add_conditional_edges(
+        START, lambda state: "revise_requested" if "instructions" in state else "draft_content",
+        ["draft_content", "revise_requested"],
+    )
     graph.add_edge("draft_content", "review_content")
     graph.add_conditional_edges(
         "review_content", route_after_review,
         {"create_document": "create_document", "revise_content": "revise_content", "end": END},
     )
     graph.add_edge("revise_content", "review_content")
+    graph.add_edge("revise_requested", "review_content")
     graph.add_edge("create_document", END)
     return graph.compile()
 
@@ -157,17 +181,21 @@ def build_graph():
 workflow_graph = build_graph()
 
 
-def execute_graph(request: str, plan: DocumentPlan) -> WorkflowResult:
+def execute_graph(
+    request: str, plan: DocumentPlan, *, content="", draft_version=0, instructions=None
+) -> WorkflowResult:
     initial_state: AgentState = {
         "request": request,
         "plan": plan,
-        "content": "",
-        "draft_version": 0,
+        "content": content,
+        "draft_version": draft_version,
         "revision_number": 0,
         "review": None,
         "reviewed_version": None,
         "stages": [],
     }
+    if instructions is not None:
+        initial_state["instructions"] = instructions
     with tracing_context(enabled=False):
         result = workflow_graph.invoke(initial_state)
     review = result["review"]
@@ -185,4 +213,6 @@ def execute_graph(request: str, plan: DocumentPlan) -> WorkflowResult:
         review=ReviewStatus(draft_version=version, outcome="passed" if review.passed else "failed"),
         stages=stages,
         document_path=str(Path(path).resolve()) if path else None,
+        content=result["content"],
+        feedback=review.feedback,
     )

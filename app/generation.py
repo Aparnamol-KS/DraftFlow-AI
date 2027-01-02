@@ -12,6 +12,7 @@ from time import monotonic
 logger = logging.getLogger("uvicorn.error.draftflow")
 correlation_id = ContextVar("correlation_id", default=None)
 deadline = ContextVar("generation_deadline", default=None)
+stage_observer = ContextVar("stage_observer", default=None)
 
 
 class GenerationCapacityError(RuntimeError):
@@ -41,14 +42,21 @@ def tracked_stage(name):
     def decorate(function):
         @wraps(function)
         def run(*args, **kwargs):
+            observer = stage_observer.get()
+            if observer:
+                observer(name, "running", None)
             log_event("started", stage=name)
             try:
                 remaining_time()
                 result = function(*args, **kwargs)
                 remaining_time()
             except Exception:
+                if observer:
+                    observer(name, "failed", None)
                 log_event("failed", stage=name, level=logging.WARNING)
                 raise
+            if observer:
+                observer(name, "completed", result)
             log_event("completed", stage=name)
             return result
         return run
@@ -62,6 +70,9 @@ class GenerationRunner:
         self.executor = ThreadPoolExecutor(max_workers=capacity, thread_name_prefix="generation")
 
     async def run(self, work):
+        return await self.start(work)
+
+    def start(self, work):
         if not self.slots.acquire(blocking=False):
             raise GenerationCapacityError
 
@@ -89,7 +100,10 @@ class GenerationRunner:
         pending = asyncio.wrap_future(future)
         # Consume failures from work that outlives the HTTP request as well.
         pending.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-        finished, _ = await asyncio.wait({pending}, timeout=max(0, expires - monotonic()))
-        if not finished or monotonic() >= expires:
-            raise GenerationDeadlineError
-        return pending.result()
+        async def wait_for_result():
+            finished, _ = await asyncio.wait({pending}, timeout=max(0, expires - monotonic()))
+            if not finished or monotonic() >= expires:
+                raise GenerationDeadlineError
+            return pending.result()
+
+        return wait_for_result()

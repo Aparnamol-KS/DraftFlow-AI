@@ -9,6 +9,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import MutableHeaders
 
 from app.agent import generate_plan
@@ -20,10 +21,14 @@ from app.generation import (
 )
 from app.graph_agent import execute_graph
 from app.llm_client import LLMProviderError
-from app.schemas import AgentRequest, AgentResponse, Task
-from app.settings import ARTIFACT_TTL, CLEANUP_INTERVAL, GENERATION_CAPACITY, GENERATION_TIMEOUT
+from app.runs import RunStore
+from app.schemas import AgentRequest, AgentResponse, RevisionRequest, RunSnapshot, Task
+from app.settings import (
+    ARTIFACT_TTL, CLEANUP_INTERVAL, GENERATION_CAPACITY, GENERATION_TIMEOUT, RUN_CAPACITY, RUN_TTL,
+)
 
 runner = GenerationRunner(GENERATION_CAPACITY, GENERATION_TIMEOUT)
+runs = RunStore(RUN_CAPACITY, RUN_TTL)
 
 
 @asynccontextmanager
@@ -33,6 +38,7 @@ async def lifespan(_app):
     async def sweep():
         while True:
             await asyncio.sleep(CLEANUP_INTERVAL)
+            runs.sweep()
             await run_in_threadpool(cleanup_expired, OUTPUT_DIR, ARTIFACT_TTL)
 
     task = asyncio.create_task(sweep())
@@ -46,7 +52,7 @@ async def lifespan(_app):
 
 app = FastAPI(
     lifespan=lifespan,
-    title="Fluid AI Autonomous Agent",
+    title="DraftFlow AI",
     description=(
         "An LLM-powered agent that plans tasks, executes them, "
         "and generates business documents."
@@ -71,6 +77,8 @@ class CorrelationMiddleware:
         async def send_with_id(message):
             if message["type"] == "http.response.start":
                 MutableHeaders(scope=message)["X-Correlation-ID"] = request_id
+                if scope["path"] == "/runs" or scope["path"].startswith("/runs/"):
+                    MutableHeaders(scope=message)["Cache-Control"] = "no-store"
             await send(message)
 
         try:
@@ -79,6 +87,41 @@ class CorrelationMiddleware:
             correlation_id.reset(token)
 
 
+class RequestSizeMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("method") != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > 32 * 1024:
+                response = JSONResponse({"detail": "Request body exceeds 32 KiB."}, status_code=413)
+                await response(scope, receive, send)
+                return
+            body.extend(chunk)
+            if not message.get("more_body"):
+                break
+
+        async def replay():
+            nonlocal body
+            if body is None:
+                return await receive()
+            message = {"type": "http.request", "body": bytes(body), "more_body": False}
+            body = None
+            return message
+
+        await self.app(scope, replay, send)
+
+
+app.add_middleware(RequestSizeMiddleware)
 app.add_middleware(CorrelationMiddleware)
 
 
@@ -126,7 +169,11 @@ async def handle_invalid_request(_request: Request, exc: RequestValidationError)
         status_code=422,
         content={
             "detail": [
-                {"loc": error["loc"], "type": error["type"], "msg": "Invalid request value."}
+                {
+                    "loc": error["loc"][:1] if error["type"] == "extra_forbidden" else error["loc"],
+                    "type": error["type"],
+                    "msg": "Invalid request value.",
+                }
                 for error in exc.errors()
             ]
         },
@@ -199,24 +246,56 @@ async def run_agent(payload: AgentRequest):
         result = await runner.run(lambda: generate_response(payload.request))
         log_event(result.status)
         return result
-    except GenerationCapacityError:
+    except Exception as exc:
+        raise describe_generation_error(exc) from None
+
+
+def describe_generation_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, GenerationCapacityError):
         log_event("capacity_exceeded", level=logging.WARNING)
-        raise HTTPException(
+        return HTTPException(
             status_code=503,
             detail={"code": "generation_capacity_exceeded", "message": "All generation slots are busy."},
-        ) from None
-    except GenerationDeadlineError:
+        )
+    if isinstance(exc, GenerationDeadlineError):
         log_event("deadline_exceeded", level=logging.WARNING)
-        raise HTTPException(
+        return HTTPException(
             status_code=504,
             detail={"code": "generation_deadline_exceeded", "message": "Document generation exceeded its time limit."},
-        ) from None
-    except LLMProviderError as exc:
+        )
+    if isinstance(exc, LLMProviderError):
         log_event("provider_failure", level=logging.WARNING)
-        raise handle_provider_error(exc) from None
-    except Exception:
-        log_event("internal_failure", level=logging.ERROR)
-        raise HTTPException(status_code=500, detail="Document generation failed internally.") from None
+        return handle_provider_error(exc)
+    log_event("internal_failure", level=logging.ERROR)
+    return HTTPException(status_code=500, detail="Document generation failed internally.")
+
+
+@app.post("/runs", response_model=RunSnapshot, status_code=202)
+async def create_run(payload: AgentRequest):
+    return runs.start(runs.create(payload.request), runner, plan_document, describe_generation_error)
+
+
+@app.get("/runs/{run_id}", response_model=RunSnapshot)
+async def get_run(run_id: str):
+    return runs.get(run_id).read()
+
+
+@app.post("/runs/{run_id}/revisions", response_model=RunSnapshot, status_code=202)
+async def revise_run(run_id: str, payload: RevisionRequest):
+    run = runs.get(run_id)
+    if run.snapshot.status == "running":
+        raise HTTPException(409, "This run already has an operation in progress.")
+    draft = run.snapshot.draft
+    if draft is None:
+        raise HTTPException(409, "This run has no draft to revise.")
+    if draft.draft_version != payload.expected_version:
+        raise HTTPException(409, {
+            "code": "stale_draft_version",
+            "message": "A newer draft is available. Review it before submitting your changes again.",
+        })
+    return runs.start(
+        run, runner, plan_document, describe_generation_error, instructions=payload.instructions,
+    )
 
 
 class DownloadResponse(FileResponse):
@@ -254,3 +333,8 @@ def download_document(document_key: str):
         raise HTTPException(status_code=500, detail="Document could not be opened.") from None
 
     return DownloadResponse(path, info, release)
+
+
+frontend_dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+if (frontend_dist / "index.html").is_file():
+    app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="workspace")

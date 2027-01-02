@@ -81,6 +81,8 @@ class WorkflowResult(BaseModel):
     review: ReviewStatus
     stages: list[StageResult]
     document_path: str | None = None
+    content: str
+    feedback: str
 
 
 class AgentResponse(BaseModel):
@@ -97,3 +99,54 @@ class AgentResponse(BaseModel):
     draft_version: int
     review: ReviewStatus
     stages: list[StageResult]
+
+
+class RevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instructions: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=2000)]
+    expected_version: int = Field(strict=True, ge=1)
+
+
+class RunReview(ReviewStatus):
+    feedback: str
+
+
+class DraftPreview(BaseModel):
+    title: str
+    document_type: str
+    assumptions: list[str]
+    markdown: str
+    draft_version: int
+    revision_count: int
+    automatic_revisions: int
+    review: RunReview
+    document_url: str | None
+
+
+RunStage = Literal["planning", "revise_requested", "draft_content", "review_content", "revise_content", "create_document"]
+
+
+class RunStep(BaseModel):
+    stage: RunStage
+    status: Literal["running", "completed", "failed"]
+    description: str | None = None
+    draft_version: int | None = None
+    automatic_revision: int | None = None
+    review: RunReview | None = None
+
+
+class RunError(BaseModel):
+    status_code: int
+    code: str
+    message: str
+
+
+class RunSnapshot(BaseModel):
+    id: str
+    correlation_id: str
+    status: Literal["running", "completed", "needs_attention", "failed", "timeout"]
+    operation: Literal["generation", "revision"]
+    stages: list[RunStep]
+    draft: DraftPreview | None = None
+    error: RunError | None = None

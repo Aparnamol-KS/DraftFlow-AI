@@ -317,7 +317,7 @@ def _set_document_properties(doc: Document, title: str, document_type: str) -> N
     props = doc.core_properties
     props.title = title
     props.subject = document_type
-    props.author = "Fluid AI Agent"
+    props.author = "DraftFlow AI"
 
 
 def create_docx(
@@ -514,7 +514,7 @@ def create_docx(
     footer = section.footer.paragraphs[0]
     footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
     footer.paragraph_format.space_before = Pt(3)
-    footer_run = footer.add_run("Fluid AI Agent  |  ")
+    footer_run = footer.add_run("DraftFlow AI  |  ")
     footer_run.font.size = Pt(8)
     footer_run.font.color.rgb = RGBColor.from_string(MUTED_TEXT)
     add_page_number(footer)
