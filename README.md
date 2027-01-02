@@ -2,9 +2,9 @@
 
 DraftFlow AI turns a prompt into a reviewed document with a Markdown preview and a Word download. The React workspace shows live workflow stages, review feedback by draft version, and the results of user-requested revisions.
 
-![DraftFlow AI desktop workspace showing a reviewed onboarding guide and its workflow](docs/screenshots/workspace-desktop.png)
+![Desktop workspace with a horizontal Plan, Draft, Review, and Export workflow above the prompt and draft preview](docs/screenshots/workspace-desktop.png)
 
-[View the mobile workspace](docs/screenshots/workspace-mobile.png). The screenshots use a mocked onboarding guide.
+[View the mobile workspace](docs/screenshots/workspace-mobile.png) to see the two-column workflow and stacked panels. Both screenshots show the running app with a mocked provider response.
 
 ## Features
 
@@ -43,14 +43,14 @@ To serve the production build locally, run `npm --prefix frontend run build` and
 ## Create a document
 
 1. Enter a prompt with the purpose, audience and required sections. Select **Generate document**.
-2. Follow **Workflow** while DraftFlow plans, drafts, reviews, and applies up to two automatic revisions. A passing review enables **Download Word document**.
+2. Follow **Workflow** through **Plan**, **Draft**, **Review**, and **Export**. Open **Execution history** to see individual events, including up to two automatic revisions per cycle. A passing review enables **Download Word document**.
 3. Use **Review feedback** to inspect the verdict for the displayed version. A run that reaches the automatic revision limit with a failing review shows **Needs attention**.
-4. Enter your changes under **Revision instructions** and select **Request revision**. The workflow reviews the result and applies another bounded automatic revision cycle if needed. If a revision operation fails, the workspace keeps the previous draft and its existing download.
+4. Enter your changes under **Revision instructions** and select **Request revision**. DraftFlow reuses the plan, edits the submitted version, and reviews the result. The previous draft and its download stay available while the revision runs and if the operation fails. If the new draft exhausts its automatic revisions, **Review feedback** shows its verdict while the preview retains the last approved draft when one exists.
 5. Select **Download Word document**. The downloaded file uses the attachment filename supplied by the backend.
 
 ## Architecture and appearance
 
-FastAPI owns request validation, admission to the bounded generation pool, deadlines, and export access. Groq generates plans and content. LangGraph runs **Draft → Review → Automatic revision when needed → Review → Export** after planning. Requested revisions enter the same graph before a new review. Review feedback is versioned, and DOCX export requires a passing review for the exact version being exported.
+FastAPI validates requests, admits generation and revision jobs to a shared worker pool, and enforces operation deadlines. The React workspace polls FastAPI for run snapshots that carry stage events and draft state. Groq supplies planning, drafting, editing, and review responses. After planning, LangGraph runs the drafting and review cycle. Requested revisions reuse the existing plan and enter the same graph at the edit step. Review feedback is versioned, and DOCX export requires a passing review for the exact version being exported.
 
 ```mermaid
 flowchart TD
@@ -67,7 +67,7 @@ flowchart TD
 
 The React app uses a typed API client in `frontend/src/api`, run contracts in `frontend/src/types`, polling and workflow presentation in `frontend/src/features/documents`, and shared form and preview components in `frontend/src/components`. Markdown supports tables and code, skips raw HTML, sanitizes rendered nodes, and blocks embedded images and unsafe link protocols.
 
-The default theme uses dark slate surfaces, high-contrast text and indigo controls. Tailwind CSS v4 utilities are in the React components. `frontend/src/index.css` imports Tailwind and the requested Inter weights from Google Fonts, with a system sans-serif fallback. The workflow indicator respects reduced-motion preferences.
+The compact workspace places the workflow above the prompt and preview. At desktop widths, the prompt sits beside a wider preview, with review feedback below the draft. At narrower widths the panels stack, and on phones the four workflow stages wrap into two columns. Execution history starts collapsed. The dark theme uses slate surfaces and indigo controls with visible keyboard focus. Tailwind CSS v4 utilities are in the React components, and `frontend/src/index.css` imports Inter with a system sans-serif fallback. The workflow indicator respects reduced-motion preferences.
 
 ## API
 
@@ -82,9 +82,9 @@ Visit http://127.0.0.1:8000/docs for schemas. JSON generation and revision bodie
 | `GET /documents/{key}` | Downloads the DOCX with a `Content-Disposition` attachment filename. Existing managed and legacy links remain valid subject to their retention rules. |
 | `GET /health` | Reports whether the API is running. |
 
-A run snapshot includes an opaque ID, operation correlation ID, operation type, status, current operation stages, and an optional draft and error. Stage events report running, completed, or failed execution. The UI displays pending stages before they have executed. Successful operations return `completed` or `needs_attention` with the latest reviewed draft, version, assumptions, revision counts, review feedback, and any eligible download URL. While a requested revision runs, the API continues to serve the previous reviewed draft. Versions start at 1 and advance once per completed edit in a committed draft cycle. The cumulative revision count is the draft version minus one. The automatic count records edits within the latest committed cycle.
+A run snapshot includes an opaque ID, operation correlation ID, operation type, status, current operation stages, and an optional draft and error. Stage events report running, completed, or failed execution. The UI displays pending stages before they have executed. Successful operations return `completed` or `needs_attention` with draft metadata, review feedback, and any eligible download URL. When a revision exhausts its automatic attempts and an approved draft already exists, the snapshot retains that draft and records the rejected revision?s feedback in the latest review stage. While a requested revision runs, the API continues to serve the previous reviewed draft. Versions start at 1 and advance once per completed edit in a committed draft cycle. The cumulative revision count is the draft version minus one. The automatic count records edits within the latest committed cycle.
 
-Admission failures return HTTP 503. A synchronous deadline returns 504. After a run has been accepted, later failures appear in the polled snapshot as `failed` or `timeout` with a safe message and equivalent HTTP status. Responses include a server-generated `X-Correlation-ID`. Generation logs record stage, event and correlation ID.
+Admission failures return HTTP 503. A synchronous deadline returns 504. After a run has been accepted, later failures appear in the polled snapshot as `failed` or `timeout` with a safe message and equivalent HTTP status. Responses include a server-generated `X-Correlation-ID`. Generation logs record stage, event, correlation ID, and review diagnostics such as response length and validation outcome.
 
 ## Local storage and limits
 

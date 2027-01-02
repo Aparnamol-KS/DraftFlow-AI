@@ -12,7 +12,9 @@ from test_graph_agent import APPROVED, PLAN, REJECTED, completion
 outputs = TemporaryDirectory(prefix="draftflow-test-")
 document.OUTPUT_DIR = main.OUTPUT_DIR = Path(outputs.name)
 
-DRAFT = """## First week
+DRAFT = """# **Onboarding Guide**
+
+## First week
 
 Read the handbook and meet your team.
 

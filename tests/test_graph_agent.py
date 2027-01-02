@@ -206,6 +206,11 @@ def test_graph_preserves_provider_error_metadata(script_provider):
     SimpleNamespace(choices=[]), SimpleNamespace(choices="malformed"),
     completion(" "), completion(None), completion("unfinished", "length"),
     completion("unexpected", "tool_calls"),
+    completion(["unexpected content shape"]), completion("x" * 64_001),
+    llm_client.APIResponseValidationError(
+        httpx.Response(200, request=httpx.Request("POST", "https://example.invalid")),
+        {"private": "provider response"},
+    ),
 ])
 def test_invalid_completion_is_upstream_failure(api, script_provider, bad_completion):
     script_provider(json.dumps(PLAN), bad_completion)
@@ -214,15 +219,30 @@ def test_invalid_completion_is_upstream_failure(api, script_provider, bad_comple
     assert response.json() == {"detail": "The AI provider returned an unusable response."}
 
 
+def test_groq_json_mode_validation_error_recovers(api, script_provider, caplog):
+    response = httpx.Response(400, request=httpx.Request("POST", "https://example.invalid"))
+    error = llm_client.APIStatusError(
+        "Private provider error", response=response,
+        body={"error": {"code": "json_validate_failed", "failed_generation": "private output"}},
+    )
+    calls = script_provider(json.dumps(PLAN), INITIAL, error, APPROVED)
+    assert api.post("/agent", json={"request": REQUEST}).status_code == 200
+    assert calls[-1]["max_completion_tokens"] == 4000
+    assert "provider_json_validation" in caplog.text
+    assert "Private provider error" not in caplog.text
+    assert "private output" not in caplog.text
+
+
 @pytest.mark.parametrize("review", [
     "invalid JSON", '{"passed": "true", "feedback": ""}',
     '{"passed": false, "feedback": " "}', '{"passed": true, "feedback": "", "extra": 1}',
+    '{"passed": true}', '[]',
 ])
 def test_invalid_review_stops_workflow(api, script_provider, tmp_path, review):
-    calls = script_provider(json.dumps(PLAN), INITIAL, review)
+    calls = script_provider(json.dumps(PLAN), INITIAL, review, review)
     response = api.post("/agent", json={"request": REQUEST})
     assert response.status_code == 502
-    assert len(calls) == 3
+    assert len(calls) == 4
     assert list(tmp_path.iterdir()) == []
 
 

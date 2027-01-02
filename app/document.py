@@ -43,6 +43,33 @@ def normalize_heading(text: str) -> str:
     return re.sub(r"[\W_]+", "", text).casefold()
 
 
+def strip_duplicate_title(content: str, title: str) -> str:
+    """Remove a standalone copy of the title at the opening of the body."""
+    lines = content.lstrip("\r\n").splitlines(keepends=True)
+    for index, raw in enumerate(lines):
+        if raw.strip():
+            break
+    else:
+        return content
+    line = raw.rstrip("\r\n")
+    if line.startswith(("    ", "\t")):
+        return content
+    heading = re.fullmatch(r" {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*", line)
+    end = index + 1
+    if heading:
+        candidate = heading[1]
+    elif end < len(lines) and re.fullmatch(r" {0,3}(?:=+|-+)[ \t]*", lines[end].rstrip("\r\n")):
+        candidate = line
+        end += 1
+    elif end == len(lines) or not lines[end].strip():
+        candidate = line
+    else:
+        return content
+    if " ".join(clean_inline(candidate).casefold().split()) != " ".join(title.casefold().split()):
+        return content
+    return "".join(lines[end:]).lstrip("\r\n")
+
+
 def is_table_line(line: str) -> bool:
     return "|" in line and line.count("|") >= 2
 
@@ -377,8 +404,7 @@ def create_docx(
             paragraph = doc.add_paragraph(style="List Bullet")
             add_inline_runs(paragraph, clean_inline(assumption), font_size=10)
 
-    lines = content.splitlines()
-    title_key = normalize_heading(title)
+    lines = strip_duplicate_title(content, title).splitlines()
     assumptions_key = normalize_heading("Assumptions")
     i = 0
     in_code = False
@@ -433,9 +459,6 @@ def create_docx(
         if heading_match:
             heading_text = clean_inline(heading_match.group(2))
             heading_key = normalize_heading(heading_text)
-            if heading_key == title_key:
-                i += 1
-                continue
             if heading_key == assumptions_key and assumptions:
                 i += 1
                 continue

@@ -103,4 +103,4 @@ Return only a complete, valid JSON object.
         except ValidationError as exc:
             last_error = exc.errors(include_input=False, include_context=False, include_url=False)
 
-    raise InvalidCompletionError("The AI provider returned an invalid document plan.")
+    raise InvalidCompletionError("The AI provider returned an invalid document plan.", category="plan_schema")

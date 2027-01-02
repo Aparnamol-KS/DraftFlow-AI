@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from app.document import strip_duplicate_title
 from app.generation import correlation_id, log_event, stage_observer
 from app.graph_agent import execute_graph
 from app.schemas import DocumentPlan, DraftPreview, RunError, RunReview, RunSnapshot, RunStep
@@ -138,13 +139,15 @@ class RunStore:
                     title=plan.title,
                     document_type=plan.document_type,
                     assumptions=plan.assumptions,
-                    markdown=result.content,
+                    markdown=strip_duplicate_title(result.content, plan.title),
                     draft_version=result.draft_version,
                     revision_count=result.draft_version - 1,
                     automatic_revisions=result.revision_number,
                     review=RunReview(**result.review.model_dump(), feedback=result.feedback),
                     document_url=f"/documents/{export}" if export else None,
                 )
+                if draft and draft.review.outcome == "passed" and result.status == "needs_attention":
+                    preview = draft
                 run.plan = plan
                 updates = {"status": result.status, "draft": preview}
                 log_event(result.status)

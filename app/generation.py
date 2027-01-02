@@ -33,8 +33,8 @@ def remaining_time() -> float | None:
     return remaining
 
 
-def log_event(event: str, *, stage="generation", level=logging.INFO):
-    fields = {"event": event, "stage": stage, "correlation_id": correlation_id.get()}
+def log_event(event: str, *, stage="generation", level=logging.INFO, **metadata):
+    fields = {"event": event, "stage": stage, "correlation_id": correlation_id.get(), **metadata}
     logger.log(level, "%s", json.dumps(fields), extra=fields)
 
 

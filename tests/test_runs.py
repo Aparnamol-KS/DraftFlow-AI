@@ -1,8 +1,11 @@
 import json
+from io import BytesIO
 from threading import Event
 from time import monotonic, sleep
 
 import pytest
+from docx import Document
+from groq.types.chat import ChatCompletion
 
 from app import llm_client, main
 from app.generation import GenerationRunner
@@ -115,6 +118,95 @@ def test_failed_revision_preserves_prior_draft(api, script_provider):
     assert after["draft"] == before["draft"]
     assert after["stages"][-1]["status"] == "failed"
     assert api.get(after["draft"]["document_url"]).status_code == 200
+
+
+@pytest.mark.parametrize("failure, category, budget", [
+    ('{"passed": true', "invalid_json", 2000),
+    ('{"passed": true}', "review_schema", 2000),
+    (completion("", "length"), "truncated", 4000),
+    (completion(None), "empty_text", 4000),
+])
+def test_requested_review_recovers(api, script_provider, caplog, failure, category, budget):
+    response = ChatCompletion.model_validate({
+        "id": "offline", "model": "offline", "created": 0, "object": "chat.completion",
+        "choices": [{
+            "finish_reason": "stop", "index": 0,
+            "message": {"role": "assistant", "content": APPROVED, "reasoning": "private reasoning"},
+        }],
+        "usage": {"prompt_tokens": 123, "completion_tokens": 30, "total_tokens": 153},
+    })
+    calls = script_provider(json.dumps(PLAN), INITIAL, APPROVED, REVISED, failure, response)
+    run_id = start(api)
+    wait_for_run(api, run_id)
+    with caplog.at_level("INFO", logger="uvicorn.error.draftflow"):
+        assert revise(api, run_id, 1, "Private checklist instructions.").status_code == 202
+        after = wait_for_run(api, run_id)
+    assert after["status"] == "completed"
+    assert after["draft"]["draft_version"] == 2
+    assert after["draft"]["review"]["outcome"] == "passed"
+    assert [step["stage"] for step in after["stages"]] == [
+        "revise_requested", "review_content", "create_document",
+    ]
+    assert [call["max_completion_tokens"] for call in calls[-2:]] == [2000, budget]
+    for call in calls[-2:]:
+        assert call["response_format"] == {"type": "json_object"}
+        prompt = call["messages"][1]["content"]
+        assert REVISED in prompt and "Private checklist instructions." in prompt
+    records = [record for record in caplog.records if getattr(record, "event", None) == "review_response"]
+    assert [(record.attempt, record.category) for record in records] == [(1, category), (2, "validated")]
+    assert all(record.draft_version == 2 and record.operation == "revision" for record in records)
+    assert records[1].prompt_tokens == 123
+    assert "Private checklist instructions." not in caplog.text
+    assert "private reasoning" not in caplog.text
+    assert REVISED not in caplog.text
+    assert APPROVED not in caplog.text
+
+
+def test_exhausted_requested_review_preserves_approved_draft(api, script_provider):
+    calls = script_provider(
+        json.dumps(PLAN), INITIAL, APPROVED, REVISED,
+        completion(APPROVED, "length"), '{"passed": true}',
+    )
+    run_id = start(api)
+    before = wait_for_run(api, run_id)
+    assert revise(api, run_id, 1).status_code == 202
+    after = wait_for_run(api, run_id)
+    assert len(calls) == 6
+    assert after["status"] == "failed"
+    assert after["error"]["message"] == "The AI provider returned an unusable response."
+    assert after["draft"] == before["draft"]
+    assert after["stages"][-1]["status"] == "failed"
+    assert after["stages"][-1]["review"] is None
+    assert api.get(after["draft"]["document_url"]).status_code == 200
+
+
+def test_rejected_requested_review_preserves_approved_draft(api, script_provider):
+    script_provider(
+        json.dumps(PLAN), INITIAL, APPROVED, REVISED, REJECTED, REVISED, REJECTED, REVISED, REJECTED,
+    )
+    run_id = start(api)
+    before = wait_for_run(api, run_id)
+    assert revise(api, run_id, 1).status_code == 202
+    after = wait_for_run(api, run_id)
+    assert after["status"] == "needs_attention"
+    assert after["draft"] == before["draft"]
+    assert after["stages"][-1]["review"]["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("opening", [
+    "# **Onboarding Guide** ###\n", "Onboarding Guide\n================\n",
+    "**Onboarding Guide**\n\n",
+])
+def test_preview_and_docx_strip_only_the_opening_title(api, script_provider, opening):
+    body = "## Introduction\n\nBody\n\n## Onboarding Guide\n\nSection text"
+    calls = script_provider(json.dumps(PLAN), opening + body, "```json\n" + APPROVED + "\n```")
+    draft = wait_for_run(api, start(api))["draft"]
+    assert draft["markdown"] == body
+    assert len(calls) == 3
+    rendered = Document(BytesIO(api.get(draft["document_url"]).content))
+    assert [(p.text, p.style.name) for p in rendered.paragraphs if p.text == PLAN["title"]] == [
+        (PLAN["title"], "Title"), (PLAN["title"], "Heading 2"),
+    ]
 
 
 def test_concurrent_requests_use_the_same_capacity_and_report_live_stage(api, script_provider, monkeypatch):
